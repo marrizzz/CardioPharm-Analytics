@@ -1,0 +1,27 @@
+# Исходные данные
+data/raw/
+
+# Промежуточные данные
+data/processed/
+
+# Данные ограниченного доступа
+data/private/
+data/mapping/
+data/local_db/
+
+# Локальные настройки
+.env
+.env.*
+.venv/
+
+# Временные файлы Python
+__pycache__/
+*.pyc
+
+# Временные файлы Jupyter Notebook
+.ipynb_checkpoints/
+
+# Архивы
+*.zip
+*.rar
+*.7z
