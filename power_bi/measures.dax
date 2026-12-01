@@ -1,0 +1,46 @@
+// Add each measure separately to Power BI Desktop. Single-select dim_scenario[scenario].
+Known amount RUB =
+IF(HASONEVALUE(dim_scenario[scenario]), DIVIDE(SUM(fact_procurement[amount_kopecks]), 100))
+
+Items =
+IF(HASONEVALUE(dim_scenario[scenario]), COUNTROWS(fact_procurement))
+
+Contracts =
+IF(HASONEVALUE(dim_scenario[scenario]), DISTINCTCOUNT(fact_procurement[contract_id]))
+
+Customers known =
+IF(HASONEVALUE(dim_scenario[scenario]), DISTINCTCOUNTNOBLANK(fact_procurement[customer_id]))
+
+Suppliers uniquely attributed =
+IF(HASONEVALUE(dim_scenario[scenario]), DISTINCTCOUNTNOBLANK(fact_procurement[supplier_id]))
+
+MNN share =
+DIVIDE([Known amount RUB], CALCULATE([Known amount RUB], REMOVEFILTERS(dim_mnn[mnn_name], dim_mnn[mnn_id])))
+
+Both missing rows =
+IF(HASONEVALUE(dim_scenario[scenario]), SUM(fact_procurement[both_missing]))
+
+Both missing share =
+DIVIDE([Both missing rows], [Items])
+
+Unattributed supplier amount RUB =
+CALCULATE([Known amount RUB], KEEPFILTERS(ISBLANK(fact_procurement[supplier_id])))
+
+Mean price A =
+IF(HASONEVALUE(dim_scenario[scenario]) && HASONEVALUE(fact_procurement[price_group]) && NOT ISBLANK(SELECTEDVALUE(fact_procurement[price_group])),
+    CALCULATE(AVERAGE(fact_procurement[unit_price]), KEEPFILTERS(fact_procurement[price_a] = 1)))
+
+Median price A =
+IF(HASONEVALUE(dim_scenario[scenario]) && HASONEVALUE(fact_procurement[price_group]) && NOT ISBLANK(SELECTEDVALUE(fact_procurement[price_group])),
+    CALCULATE(MEDIAN(fact_procurement[unit_price]), KEEPFILTERS(fact_procurement[price_a] = 1)))
+
+Mean price B =
+IF(HASONEVALUE(dim_scenario[scenario]) && HASONEVALUE(fact_procurement[price_group]) && NOT ISBLANK(SELECTEDVALUE(fact_procurement[price_group])),
+    CALCULATE(AVERAGE(fact_procurement[unit_price]), KEEPFILTERS(fact_procurement[price_b] = 1)))
+
+Weighted price =
+IF(HASONEVALUE(dim_scenario[scenario]) && HASONEVALUE(fact_procurement[price_group]) && NOT ISBLANK(SELECTEDVALUE(fact_procurement[price_group])),
+    CALCULATE(DIVIDE(DIVIDE(SUM(fact_procurement[amount_kopecks]),100), SUM(fact_procurement[quantity])), KEEPFILTERS(fact_procurement[price_b] = 1)))
+
+Mean price delta pct =
+IF(NOT ISBLANK([Mean price B]), DIVIDE([Mean price B] - [Mean price A], [Mean price A]))
