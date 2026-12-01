@@ -25,3 +25,9 @@ __pycache__/
 *.zip
 *.rar
 *.7z
+
+# Локальные аналитические модели и рабочие копии Power BI
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.pbix

@@ -1,0 +1,36 @@
+// Add as separate measures. Format share measures as Percentage.
+Доля TOP-5 поставщиков =
+VAR Participants = FILTER(ALLSELECTED(fact_procurement[supplier_id]), NOT ISBLANK(fact_procurement[supplier_id]))
+VAR Leaders = TOPN(5, Participants, [Known amount RUB], DESC, fact_procurement[supplier_id], ASC)
+RETURN DIVIDE(SUMX(Leaders, [Known amount RUB]), CALCULATE([Known amount RUB], ALLSELECTED(fact_procurement[supplier_id])))
+
+Доля TOP-10 поставщиков =
+VAR Participants = FILTER(ALLSELECTED(fact_procurement[supplier_id]), NOT ISBLANK(fact_procurement[supplier_id]))
+VAR Leaders = TOPN(10, Participants, [Known amount RUB], DESC, fact_procurement[supplier_id], ASC)
+RETURN DIVIDE(SUMX(Leaders, [Known amount RUB]), CALCULATE([Known amount RUB], ALLSELECTED(fact_procurement[supplier_id])))
+
+Доля TOP-5 заказчиков =
+VAR Participants = FILTER(ALLSELECTED(fact_procurement[customer_id]), NOT ISBLANK(fact_procurement[customer_id]))
+VAR Leaders = TOPN(5, Participants, [Known amount RUB], DESC, fact_procurement[customer_id], ASC)
+RETURN DIVIDE(SUMX(Leaders, [Known amount RUB]), CALCULATE([Known amount RUB], ALLSELECTED(fact_procurement[customer_id])))
+
+Доля TOP-10 заказчиков =
+VAR Participants = FILTER(ALLSELECTED(fact_procurement[customer_id]), NOT ISBLANK(fact_procurement[customer_id]))
+VAR Leaders = TOPN(10, Participants, [Known amount RUB], DESC, fact_procurement[customer_id], ASC)
+RETURN DIVIDE(SUMX(Leaders, [Known amount RUB]), CALCULATE([Known amount RUB], ALLSELECTED(fact_procurement[customer_id])))
+
+HHI поставщиков =
+VAR AmountInScope = CALCULATE([Known amount RUB], ALLSELECTED(fact_procurement[supplier_id]))
+VAR UnknownAmount = CALCULATE([Unattributed supplier amount RUB], ALLSELECTED(fact_procurement[supplier_id]))
+VAR Participants = FILTER(ALLSELECTED(fact_procurement[supplier_id]), NOT ISBLANK(fact_procurement[supplier_id]))
+RETURN IF(AmountInScope > 0 && COALESCE(UnknownAmount, 0) = 0,
+    SUMX(Participants, POWER(100 * DIVIDE([Known amount RUB], AmountInScope), 2)))
+
+Действующие моно РУ =
+CALCULATE(DISTINCTCOUNTNOBLANK(grls_snapshot[registration_id]),
+    KEEPFILTERS(grls_snapshot[status] = "Действующий"),
+    KEEPFILTERS(grls_snapshot[composition_type] = "Моно"),
+    KEEPFILTERS(grls_snapshot[substance] = 0))
+
+Известная стоимость матрицы =
+DIVIDE(SUM(portfolio_matrix[cents]), 100)
