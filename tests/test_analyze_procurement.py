@@ -49,6 +49,12 @@ class AnalysisTests(unittest.TestCase):
         self.assertEqual((a['a_n'],a['b_n']),(1,0))
         self.assertIsNone(a['weighted_price_b'])
 
+    def test_accumulated_rounding(self):
+        self.item(1, q=100, price=1.01, amount=10060)
+        result = analyze(self.db, self.groups([1]))['price_keep_all'][0]
+        self.assertEqual(result['b_n'], 1)
+        self.assertAlmostEqual(result['weighted_price_b'], 1.006)
+
     def test_unknown_item(self):
         self.item(1)
         with self.assertRaises(ValueError):
