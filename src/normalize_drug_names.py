@@ -9,7 +9,9 @@ import unicodedata
 from collections import defaultdict
 
 def clean(value):
-    text = unicodedata.normalize("NFKC", str(value or "")).casefold().replace("ё", "е")
+    if pd.isna(value):
+        return ""
+    text = unicodedata.normalize("NFKC", str(value)).casefold().replace("ё", "е")
     text = re.sub("[‐‑‒–—−]", "-", text).replace("®", "").replace("™", "")
     text = re.sub(r"\s*\+\s*", "+", text)
     return " ".join(text.split()).strip(' ."«»')
@@ -179,7 +181,11 @@ def normalize(frame, description_column, pairs):
             brands[t].add(i)
     names = inns | set(brands)
     decisions = []
-    for raw in frame[description_column].unique():
+    descriptions = frame[description_column]
+    unique = descriptions.dropna().unique().tolist()
+    if descriptions.isna().any():
+        unique.append(descriptions[descriptions.isna()].iloc[0])
+    for raw in unique:
         status, normalized, component, method, term = classify(raw, inns, brands, spelling, TARGET, names)
         props = item_attributes(raw, status)
         unknown_version = method == "Торговое название по ГРЛС" and term in missing_inn
@@ -187,13 +193,31 @@ def normalize(frame, description_column, pairs):
     mapping = pd.DataFrame(decisions, columns=[description_column] + RESULT_FIELDS + ATTR_FIELDS + ["registry_has_blank_inn"])
     mapping[description_column] = mapping[description_column].astype(frame[description_column].dtype)
     out = frame.merge(mapping, on=description_column, how="left", validate="many_to_one", sort=False)
+    out.index = frame.index.copy()
     assert out[frame.columns].equals(frame)
     out["mnn_original"] = out[description_column]
     out["is_target_mnn"] = out["match_status"].isin(["Целевое МНН", "Комбинация с целевым МНН"]).astype("boolean")
     out.loc[out["match_status"].eq("На проверку"), "is_target_mnn"] = pd.NA
-    out["needs_review"] = out["match_status"].eq("На проверку") | out["attributes_ambiguous"]
+    target_single = out["match_status"].eq("Целевое МНН")
+    target_combo = out["match_status"].eq("Комбинация с целевым МНН")
+    ambiguous = out["attributes_ambiguous"].astype(bool)
+    registry_gap = out["registry_has_blank_inn"].astype(bool)
+    common = out["form_normalized"].ne("") & out["unit_normalized"].ne("")
+    strength_known = out["strength_value"].map(
+        lambda value: pd.notna(value) and value > 0
+    ).astype(bool) & out["strength_unit_normalized"].ne("")
+    # Минимальные признаки для группировки цен; это не подтверждение сопоставимости упаковок.
+    out["price_attributes_complete"] = (
+        target_single & common & strength_known & ~ambiguous & ~registry_gap
+    )
+    combo_incomplete = target_combo & (~common | out["strength_components"].eq(""))
+    out["needs_review"] = (
+        out["match_status"].eq("На проверку") | ambiguous | registry_gap
+        | (target_single & ~out["price_attributes_complete"]) | combo_incomplete
+    )
     if "unresolved_exact_repeat" in frame:
-        out["needs_review"] |= frame["unresolved_exact_repeat"].eq("True")
+        repeat = out["unresolved_exact_repeat"].astype("string").str.strip().str.casefold()
+        out["needs_review"] |= repeat.eq("true").fillna(False).astype(bool)
     return out
 
 def main():
