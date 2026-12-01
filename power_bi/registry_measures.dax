@@ -1,0 +1,24 @@
+// Add separately. These measures are independent of procurement scenario and contract date.
+GRLS records =
+DISTINCTCOUNT(fact_drug_registry[registry_row_id])
+
+GRLS known registrations =
+DISTINCTCOUNTNOBLANK(fact_drug_registry[registration_id])
+
+GRLS records by manufacturer =
+DISTINCTCOUNT(grls_manufacturer_links[registry_row_id])
+
+GRLS registrations by manufacturer =
+DISTINCTCOUNTNOBLANK(grls_manufacturer_links[registration_id])
+
+GRLS known manufacturers =
+DISTINCTCOUNTNOBLANK(grls_manufacturer_links[manufacturer_id])
+
+Price registry records =
+DISTINCTCOUNT(fact_price_registry[price_row_id])
+
+Active snapshot records =
+CALCULATE([Price registry records], KEEPFILTERS(fact_price_registry[record_status] = "Действующая"))
+
+Active snapshot known prices =
+CALCULATE(COUNT(fact_price_registry[registered_price]), KEEPFILTERS(fact_price_registry[record_status] = "Действующая"))
