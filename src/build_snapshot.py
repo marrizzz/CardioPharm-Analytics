@@ -66,8 +66,13 @@ def load_procurement(db, data):
 
 def role_keys(text):
     """В реестре цен берём только организацию с явной меткой производителя."""
-    labels = re.findall(r"(?:^|;)\s*Пр\.\s*[-–]\s*([^;]+)", str(text), re.I)
-    return json.dumps(sorted({"price:" + s.strip() for s in labels if s.strip()}), ensure_ascii=False)
+    keys = set()
+    marker = re.compile(r"((?:(?:Вл|Вып\.к|Перв\.Уп|Втор\.Уп|Пр)\.\s*)+)\s*[-–]?\s*(.+)", re.I)
+    for part in str(text).split(";"):
+        match = marker.fullmatch(part.strip())
+        if match and "пр." in match[1].casefold():
+            keys.add("price:" + match[2].strip())
+    return json.dumps(sorted(keys), ensure_ascii=False)
 
 
 def registry_inputs(data):
