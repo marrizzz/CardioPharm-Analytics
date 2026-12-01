@@ -24,7 +24,10 @@ def complete(row):
     if pd.isna(row.quantity) or pd.isna(row.amount_kopecks):
         return False
     q, p = Decimal(str(row.quantity)), Decimal(str(row.unit_price))
-    return q > 0 and row.amount_kopecks >= 0 and abs(q*p*100-Decimal(int(row.amount_kopecks))) <= 1
+    # Цена единицы и сумма показаны с точностью до копейки. При умножении
+    # ошибка округления цены накапливается на каждой купленной единице.
+    tolerance_kopecks = (q + 1) / 2
+    return q > 0 and row.amount_kopecks >= 0 and abs(q*p*100-Decimal(int(row.amount_kopecks))) <= tolerance_kopecks
 
 
 def price_stats(frame, groups):
