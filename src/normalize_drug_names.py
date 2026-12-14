@@ -1,49 +1,97 @@
-"""Нормализация описаний ЕИС. Запуск из корня проекта; см. docs/run_normalization.md."""
+"""Normalize EIS descriptions using the GRLS drug-name dictionary."""
+
 import argparse
-from decimal import Decimal
-from pathlib import Path
-import pandas as pd
-from openpyxl import load_workbook
 import re
 import unicodedata
 from collections import defaultdict
+from decimal import Decimal
+from pathlib import Path
+
+import pandas as pd
+from openpyxl import load_workbook
+
+
+# Recognized words after a drug name. Other words require manual review.
+ALLOWED_TAIL = re.compile(
+    r"^(?:\d|[№%]|no\s*\d|жнвлп\b|грлс\b|"
+    r"таб\b|тб\b|табл\b|таблет|капсул|раствор|концентр|порош|лиофилизат|"
+    r"аэрозоль|спрей|мазь|гель\b|крем|капли|сироп|масло|суспенз|"
+    r"гранул|настой|эмульси|суппозитор|шприц|пластырь|драже|"
+    r"р-р|ампул|дозировк|лекарственн|единица измерения|глазные|для\b|"
+    r"пленка|жидкость|тбл|флакон|паста\b|субстанция)"
+)
+SALT_PATTERN = re.compile(
+    r"^(?:бисопролол[а]? (?:геми)?фумарат|"
+    r"метопролол[а]? (?:тартрат|сукцинат)|"
+    r"(?:пропранолол|соталол|верапамил|дилтиазем|амиодарон|пропафенон)"
+    r"[а]? гидрохлорид|лаппаконитин)(?:\b|$)"
+)
+RESULT_FIELDS = [
+    "match_status", "mnn_normalized", "target_component", "match_method",
+    "matched_name",
+]
+ATTR_FIELDS = [
+    "form_normalized", "strength_value", "strength_unit_normalized",
+    "unit_normalized", "consumer_pack_size", "consumer_pack_unit",
+    "vial_volume_ml", "attributes_ambiguous", "strength_components",
+]
+
 
 def clean(value):
     if pd.isna(value):
         return ""
-    text = unicodedata.normalize("NFKC", str(value)).casefold().replace("ё", "е")
-    text = re.sub("[‐‑‒–—−]", "-", text).replace("®", "").replace("™", "")
+    text = unicodedata.normalize("NFKC", str(value)).casefold()
+    text = text.replace("ё", "е")
+    text = re.sub("[‐‑‒–—−]", "-", text)
+    text = text.replace("®", "").replace("™", "")
     text = re.sub(r"\s*\+\s*", "+", text)
     return " ".join(text.split()).strip(' ."«»')
 
+
+TARGET = {clean(name): name for name in (
+    "Амиодарон", "Соталол", "Пропафенон", "Лаппаконитина гидробромид",
+    "Бисопролол", "Метопролол", "Пропранолол", "Верапамил", "Дилтиазем",
+)}
+
+
 def product_text(description):
     text = clean(description)
-    text = re.sub(r"^\d+\.\s+|^поставка лекарственного препарата для медицинского применения\s+", "", text)
-    text = re.sub(r"^21\.20\.10\.\d+: [^:]+? 21\.20\.10\.\d+-\d+\s+", "", text)
+    text = re.sub(
+        r"^\d+\.\s+|^поставка лекарственного препарата для медицинского применения\s+",
+        "", text,
+    )
+    text = re.sub(
+        r"^21\.20\.10\.\d+: [^:]+? 21\.20\.10\.\d+-\d+\s+", "", text,
+    )
     text = re.sub(r"^таб\.\s+", "", text)
     return re.sub(r"^гемангиол(?=раствор\b)", "гемангиол ", text)
+
 
 def composition_key(value):
     if "[" in value or "]" in value:
         return clean(value)
-    return "+".join(sorted(clean(part) for part in value.split("+")))
+    components = [clean(part) for part in value.split("+")]
+    return "+".join(sorted(components))
+
 
 def first_name(text, names):
-    # A full dictionary entry must end on a token boundary.
-    for end in reversed([m.end() for m in re.finditer(r"[\w)\]]+(?=$|[^\w])", text)]):
-        term = text[:end]
+    # Prefer the longest complete dictionary name at the start of the description.
+    matches = list(re.finditer(r"[\w)\]]+(?=$|[^\w])", text))
+    for match in reversed(matches):
+        term = text[:match.end()]
         if term in names:
             return term
     return ""
 
+
 def classify(raw, inns, brands, spelling, target, names_lookup):
     text = product_text(raw)
-    # Соль, явно названная вместо изучаемого МНН, требует собственного основания.
-    if re.match(r"^(?:бисопролол[а]? (?:геми)?фумарат|метопролол[а]? (?:тартрат|сукцинат)|(?:пропранолол|соталол|верапамил|дилтиазем|амиодарон|пропафенон)[а]? гидрохлорид|лаппаконитин)(?:\b|$)", text):
+    if SALT_PATTERN.match(text):
         return ("На проверку", "", "", "Проверить соль или форму вещества", "")
     term = first_name(text, names_lookup)
     if not term:
         return ("На проверку", "", "", "Нет однозначного названия", "")
+
     tail = text[len(term):].lstrip(" ,;:.()«»")
     agreement = False
     if tail.startswith("/") and term in inns:
@@ -52,92 +100,139 @@ def classify(raw, inns, brands, spelling, target, names_lookup):
         if trade and brands[trade] == {term}:
             tail = second[len(trade):].lstrip(" ,;:.()«»")
             agreement = True
-    if tail and not allowed_tail.match(tail):
+    if tail and not ALLOWED_TAIL.match(tail):
         return ("На проверку", "", "", "Неоднозначное продолжение", term)
-    if re.search(r"\+\s*[а-яa-z]",tail):
+    if re.search(r"\+\s*[а-яa-z]", tail):
         return ("На проверку", "", "", "Проверить компоненты", term)
+
     if term in inns:
         options = {composition_key(term)}
-        method = "МНН и ТН согласуются" if agreement else "МНН в описании"
+        method = "МНН в описании"
+        if agreement:
+            method = "МНН и ТН согласуются"
     else:
-        options = {composition_key(v) for v in brands[term]}
+        options = {composition_key(name) for name in brands[term]}
         method = "Торговое название по ГРЛС"
     if len(options) != 1:
         return ("На проверку", "", "", "Несколько составов ГРЛС", term)
+
     key = next(iter(options))
-    components = key.split("+") if "[" not in key and "]" not in key else [key]
-    matched = [pretty for key,pretty in target.items() if key in components]
+    components = [key] if "[" in key or "]" in key else key.split("+")
+    matched = [name for key, name in target.items() if key in components]
     if matched and len(components) == 1:
         status = "Целевое МНН"
     elif matched:
         status = "Комбинация с целевым МНН"
     else:
         status = "Вне девяти МНН"
-    composition = " + ".join(target.get(c, spelling.get(c,c)) for c in components)
+    composition = " + ".join(
+        target.get(part, spelling.get(part, part)) for part in components
+    )
     return (status, composition, " + ".join(matched), method, term)
 
-allowed_tail = re.compile(
-    r"^(?:\d|[№%]|no\s*\d|жнвлп\b|грлс\b|"
-    r"таб\b|тб\b|табл\b|таблет|капсул|раствор|концентр|порош|лиофилизат|"
-    r"аэрозоль|спрей|мазь|гель\b|крем|капли|сироп|масло|суспенз|"
-    r"гранул|настой|эмульси|суппозитор|шприц|пластырь|драже|"
-    r"р-р|ампул|дозировк|лекарственн|единица измерения|глазные|для\b|"
-    r"пленка|жидкость|тбл|флакон|паста\b|субстанция)"
-)
 
-
-def attributes(raw):
-    """Извлекаем только явные признаки; несколько вариантов остаются на проверку."""
-    text = clean(raw)
-    text = re.sub(r"(?<=\d),(?=\d)", ".", text)
+def drug_forms(text):
     forms = set()
-    for match in re.finditer(r"таблет(?:ки|ок|ка|ку|ках)?\b|\bтабл?\.|\bтб\.", text):
+    pattern = r"таблет(?:ки|ок|ка|ку|ках)?\b|\bтабл?\.|\bтб\."
+    for match in re.finditer(pattern, text):
         fragment = text[match.end():].lstrip(" ,;:")
         if re.match(r"(?:с )?(?:пролонг|модифицир|замедлен)", fragment):
-            forms.add("таблетки пролонгированного/модифицированного высвобождения" if not fragment.startswith(("с пролонг","пролонг")) else "таблетки пролонгированного высвобождения")
+            if fragment.startswith(("с пролонг", "пролонг")):
+                forms.add("таблетки пролонгированного высвобождения")
+            else:
+                forms.add("таблетки пролонгированного/модифицированного высвобождения")
         elif re.match(r"покрыт\w* пленочн", fragment):
             forms.add("таблетки с пленочной оболочкой")
         elif re.match(r"покрыт\w* оболоч", fragment):
             forms.add("таблетки с оболочкой")
-        elif not text[max(0,match.start()-2):match.start()].endswith("("):
+        elif not text[max(0, match.start() - 2):match.start()].endswith("("):
             forms.add("таблетки")
-    if "концентрат для приготовления раствора" in text:
-        forms.add("концентрат для приготовления раствора для внутривенного введения" if "концентрат для приготовления раствора для внутривенного введения" in text else "концентрат для приготовления раствора")
-    for pattern,label in [(r"\bраствор для внутривенного введения","раствор для внутривенного введения"),
-                          (r"\bраствор для приема внутрь","раствор для приема внутрь"),
-                          (r"\bраствор для инъекций","раствор для инъекций"),(r"\bкапсул(?:а|ы|ах)\b","капсулы")]:
-        if re.search(pattern,text): forms.add(label)
-    strengths=set()
-    for value,unit,den,base in re.findall(r"(?<![\w.])(\d+(?:\.\d+)?)\s*(мкг|мг|г)\b(?:\s*/\s*(\d+(?:\.\d+)?)?\s*(мл|л|дозу|доза))?",text):
-        amount=Decimal(value)
+    concentrate = "концентрат для приготовления раствора"
+    if concentrate in text:
+        if concentrate + " для внутривенного введения" in text:
+            forms.add(concentrate + " для внутривенного введения")
+        else:
+            forms.add(concentrate)
+    patterns = [
+        (r"\bраствор для внутривенного введения", "раствор для внутривенного введения"),
+        (r"\bраствор для приема внутрь", "раствор для приема внутрь"),
+        (r"\bраствор для инъекций", "раствор для инъекций"),
+        (r"\bкапсул(?:а|ы|ах)\b", "капсулы"),
+    ]
+    for pattern, label in patterns:
+        if re.search(pattern, text):
+            forms.add(label)
+    return forms
+
+
+def drug_strengths(text):
+    strengths = set()
+    pattern = (
+        r"(?<![\w.])(\d+(?:\.\d+)?)\s*(мкг|мг|г)\b"
+        r"(?:\s*/\s*(\d+(?:\.\d+)?)?\s*(мл|л|дозу|доза))?"
+    )
+    factors = {"мкг": Decimal("0.001"), "мг": Decimal(1), "г": Decimal(1000)}
+    for value, unit, denominator, base in re.findall(pattern, text):
+        amount = Decimal(value)
         if base:
-            divisor=Decimal(den or "1")
-            if divisor<=0:continue
-            amount=amount/divisor
-            if base=="л":amount/=1000;base="мл"
-            if base=="дозу":base="доза"
-        amount*= {"мкг":Decimal("0.001"),"мг":Decimal(1),"г":Decimal(1000)}[unit]
-        strengths.add((amount,"мг/"+base if base else "мг"))
-    units=set()
-    for pattern,label in [(r"единица измерения (?:товара|группы)[:\s]*(?:штука|шт\b)|штука\s*\(шт\)|[,;]\s*шт\.?$","шт"),
-                          (r"кубический сантиметр[^,]{0,20}миллилитр|единица измерения (?:товара|группы)[:\s]*(?:мл\b|миллилитр)","мл"),
-                          (r"единица измерения (?:товара|группы)[:\s]*миллиграмм","мг")]:
-        if re.search(pattern,text): units.add(label)
-    packs=set()
-    for value in re.findall(r"потреб(?:\.|ительских)\s+единиц в потребительской упаковке[:\s]+(\d+(?:\.\d+)?)",text):
-        if len(units)==1:packs.add((Decimal(value),next(iter(units))))
-    if forms and all(f.startswith("таблетки") or f=="капсулы" for f in forms):
-        for value in re.findall(r"(?:\bno|№)\s*(\d+)\b",text):
-            packs.add((Decimal(value),"шт"))
-    volumes=set(Decimal(v) for v in re.findall(r"(\d+(?:\.\d+)?)\s*мл\s*(?:[-,]\s*)?флакон",text))
-    form=next(iter(forms)) if len(forms)==1 else ""
-    if len(strengths)==1:strength,str_unit=next(iter(strengths))
-    else:strength,str_unit=None,""
-    if len(packs)==1:pack,pack_unit=next(iter(packs))
-    else:pack,pack_unit=None,""
-    return (form,strength,str_unit,next(iter(units)) if len(units)==1 else "",
-            pack,pack_unit,next(iter(volumes)) if len(volumes)==1 else None,
-            len(forms)>1 or len(strengths)>1 or len(units)>1 or len(packs)>1)
+            divisor = Decimal(denominator or "1")
+            if divisor <= 0:
+                continue
+            amount /= divisor
+            if base == "л":
+                amount /= 1000
+                base = "мл"
+            if base == "дозу":
+                base = "доза"
+        amount *= factors[unit]
+        strengths.add((amount, "мг/" + base if base else "мг"))
+    return strengths
+
+
+def units_and_packs(text, forms):
+    units = set()
+    patterns = [
+        (r"единица измерения (?:товара|группы)[:\s]*(?:штука|шт\b)"
+         r"|штука\s*\(шт\)|[,;]\s*шт\.?$", "шт"),
+        (r"кубический сантиметр[^,]{0,20}миллилитр"
+         r"|единица измерения (?:товара|группы)[:\s]*(?:мл\b|миллилитр)", "мл"),
+        (r"единица измерения (?:товара|группы)[:\s]*миллиграмм", "мг"),
+    ]
+    for pattern, label in patterns:
+        if re.search(pattern, text):
+            units.add(label)
+    packs = set()
+    if len(units) == 1:
+        pattern = r"потреб(?:\.|ительских)\s+единиц в потребительской упаковке[:\s]+(\d+(?:\.\d+)?)"
+        for value in re.findall(pattern, text):
+            packs.add((Decimal(value), next(iter(units))))
+    if forms and all(form.startswith("таблетки") or form == "капсулы" for form in forms):
+        for value in re.findall(r"(?:\bno|№)\s*(\d+)\b", text):
+            packs.add((Decimal(value), "шт"))
+    return units, packs
+
+
+def attributes(raw):
+    """Keep only unambiguous forms, strengths and measurement units."""
+    text = re.sub(r"(?<=\d),(?=\d)", ".", clean(raw))
+    forms = drug_forms(text)
+    strengths = drug_strengths(text)
+    units, packs = units_and_packs(text, forms)
+    volumes = {Decimal(value) for value in re.findall(
+        r"(\d+(?:\.\d+)?)\s*мл\s*(?:[-,]\s*)?флакон", text,
+    )}
+    form = next(iter(forms)) if len(forms) == 1 else ""
+    strength, strength_unit = (None, "")
+    if len(strengths) == 1:
+        strength, strength_unit = next(iter(strengths))
+    pack, pack_unit = (None, "")
+    if len(packs) == 1:
+        pack, pack_unit = next(iter(packs))
+    unit = next(iter(units)) if len(units) == 1 else ""
+    volume = next(iter(volumes)) if len(volumes) == 1 else None
+    ambiguous = any(len(values) > 1 for values in (forms, strengths, units, packs))
+    return form, strength, strength_unit, unit, pack, pack_unit, volume, ambiguous
+
 
 def item_attributes(raw, status):
     if status == "Целевое МНН":
@@ -145,17 +240,17 @@ def item_attributes(raw, status):
     if status == "Комбинация с целевым МНН":
         form, _, _, unit, size, size_unit, volume, _ = attributes(raw)
         text = re.sub(r"(?<=\d),(?=\d)", ".", clean(raw))
-        match = re.fullmatch(r"амлодипин\+бисопролол,\s*таблетки\s+(\d+(?:\.\d+)?)\s*мг\+(\d+(?:\.\d+)?)\s*мг,\s*единица измерения товара:\s*штука \(шт\)", text)
-        components = f"Амлодипин {match[1]} мг + Бисопролол {match[2]} мг" if match else ""
+        pattern = (
+            r"амлодипин\+бисопролол,\s*таблетки\s+(\d+(?:\.\d+)?)\s*мг"
+            r"\+(\d+(?:\.\d+)?)\s*мг,\s*единица измерения товара:\s*штука \(шт\)"
+        )
+        match = re.fullmatch(pattern, text)
+        components = ""
+        if match:
+            components = f"Амлодипин {match[1]} мг + Бисопролол {match[2]} мг"
         return (form, None, "", unit, size, size_unit, volume, not bool(components), components)
     return ("", None, "", "", None, "", None, False, "")
 
-
-TARGET = {clean(v): v for v in ["Амиодарон","Соталол","Пропафенон","Лаппаконитина гидробромид",
-                                "Бисопролол","Метопролол","Пропранолол","Верапамил","Дилтиазем"]}
-RESULT_FIELDS = ["match_status", "mnn_normalized", "target_component", "match_method", "matched_name"]
-ATTR_FIELDS = ["form_normalized","strength_value","strength_unit_normalized","unit_normalized",
-               "consumer_pack_size","consumer_pack_unit","vial_volume_ml","attributes_ambiguous","strength_components"]
 
 def registry_pairs(folder):
     files = sorted(folder.glob("*.xlsx"))
@@ -164,61 +259,79 @@ def registry_pairs(folder):
     for path in files:
         book = load_workbook(path, read_only=True, data_only=True)
         try:
-            yield from book.active.iter_rows(min_row=7, min_col=9, max_col=10, values_only=True)
+            for row in book.active.iter_rows(min_row=7, min_col=9, max_col=10, values_only=True):
+                yield row
         finally:
             book.close()
 
-def normalize(frame, description_column, pairs):
-    inns, brands, spelling, missing_inn = set(), defaultdict(set), {}, set()
+
+def build_dictionary(pairs):
+    inns = set()
+    brands = defaultdict(set)
+    spelling = {}
+    missing_inn = set()
     for trade, inn in pairs:
-        t, i = clean(trade), clean(inn)
-        if i in {"", "~", "-"}:
-            if t: missing_inn.add(t)
+        trade_key, inn_key = clean(trade), clean(inn)
+        if inn_key in {"", "~", "-"}:
+            if trade_key:
+                missing_inn.add(trade_key)
             continue
-        inns.add(i)
-        spelling.setdefault(i, str(inn).strip())
-        if t not in {"", "~", "-"}:
-            brands[t].add(i)
+        inns.add(inn_key)
+        spelling.setdefault(inn_key, str(inn).strip())
+        if trade_key not in {"", "~", "-"}:
+            brands[trade_key].add(inn_key)
+    return inns, brands, spelling, missing_inn
+
+
+def review_flags(out):
+    target_single = out.match_status.eq("Целевое МНН")
+    target_combo = out.match_status.eq("Комбинация с целевым МНН")
+    out["is_target_mnn"] = (target_single | target_combo).astype("boolean")
+    out.loc[out.match_status.eq("На проверку"), "is_target_mnn"] = pd.NA
+    ambiguous = out.attributes_ambiguous.astype(bool)
+    registry_gap = out.registry_has_blank_inn.astype(bool)
+    common = out.form_normalized.ne("") & out.unit_normalized.ne("")
+    strength_known = out.strength_value.map(
+        lambda value: pd.notna(value) and value > 0
+    ).astype(bool) & out.strength_unit_normalized.ne("")
+    out["price_attributes_complete"] = (
+        target_single & common & strength_known & ~ambiguous & ~registry_gap
+    )
+    combo_incomplete = target_combo & (~common | out.strength_components.eq(""))
+    out["needs_review"] = (
+        out.match_status.eq("На проверку") | ambiguous | registry_gap
+        | (target_single & ~out.price_attributes_complete) | combo_incomplete
+    )
+    if "unresolved_exact_repeat" in out:
+        repeats = out.unresolved_exact_repeat.astype("string").str.strip().str.casefold()
+        out["needs_review"] |= repeats.eq("true").fillna(False).astype(bool)
+    return out
+
+
+def normalize(frame, description_column, pairs):
+    inns, brands, spelling, missing_inn = build_dictionary(pairs)
     names = inns | set(brands)
-    decisions = []
     descriptions = frame[description_column]
     unique = descriptions.dropna().unique().tolist()
     if descriptions.isna().any():
         unique.append(descriptions[descriptions.isna()].iloc[0])
+    decisions = []
     for raw in unique:
-        status, normalized, component, method, term = classify(raw, inns, brands, spelling, TARGET, names)
+        result = classify(raw, inns, brands, spelling, TARGET, names)
+        status, _, _, method, term = result
         props = item_attributes(raw, status)
-        unknown_version = method == "Торговое название по ГРЛС" and term in missing_inn
-        decisions.append((raw, status, normalized, component, method, term, *props, unknown_version))
-    mapping = pd.DataFrame(decisions, columns=[description_column] + RESULT_FIELDS + ATTR_FIELDS + ["registry_has_blank_inn"])
-    mapping[description_column] = mapping[description_column].astype(frame[description_column].dtype)
+        registry_gap = method == "Торговое название по ГРЛС" and term in missing_inn
+        decisions.append((raw, *result, *props, registry_gap))
+    fields = [description_column] + RESULT_FIELDS + ATTR_FIELDS + ["registry_has_blank_inn"]
+    mapping = pd.DataFrame(decisions, columns=fields)
+    mapping[description_column] = mapping[description_column].astype(descriptions.dtype)
     out = frame.merge(mapping, on=description_column, how="left", validate="many_to_one", sort=False)
     out.index = frame.index.copy()
-    assert out[frame.columns].equals(frame)
+    if not out[frame.columns].equals(frame):
+        raise ValueError("Original rows changed during normalization")
     out["mnn_original"] = out[description_column]
-    out["is_target_mnn"] = out["match_status"].isin(["Целевое МНН", "Комбинация с целевым МНН"]).astype("boolean")
-    out.loc[out["match_status"].eq("На проверку"), "is_target_mnn"] = pd.NA
-    target_single = out["match_status"].eq("Целевое МНН")
-    target_combo = out["match_status"].eq("Комбинация с целевым МНН")
-    ambiguous = out["attributes_ambiguous"].astype(bool)
-    registry_gap = out["registry_has_blank_inn"].astype(bool)
-    common = out["form_normalized"].ne("") & out["unit_normalized"].ne("")
-    strength_known = out["strength_value"].map(
-        lambda value: pd.notna(value) and value > 0
-    ).astype(bool) & out["strength_unit_normalized"].ne("")
-    # Минимальные признаки для группировки цен; это не подтверждение сопоставимости упаковок.
-    out["price_attributes_complete"] = (
-        target_single & common & strength_known & ~ambiguous & ~registry_gap
-    )
-    combo_incomplete = target_combo & (~common | out["strength_components"].eq(""))
-    out["needs_review"] = (
-        out["match_status"].eq("На проверку") | ambiguous | registry_gap
-        | (target_single & ~out["price_attributes_complete"]) | combo_incomplete
-    )
-    if "unresolved_exact_repeat" in frame:
-        repeat = out["unresolved_exact_repeat"].astype("string").str.strip().str.casefold()
-        out["needs_review"] |= repeat.eq("true").fillna(False).astype(bool)
-    return out
+    return review_flags(out)
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -227,17 +340,18 @@ def main():
     base = Path(__file__).resolve().parents[1]
     if args.mode == "demo":
         folder = base / "data/sample"
-        frame = pd.read_csv(folder/"eis_descriptions.csv", dtype="string", keep_default_na=False)
-        glossary = pd.read_csv(folder/"grls_names.csv", dtype="string", keep_default_na=False)
+        frame = pd.read_csv(folder / "eis_descriptions.csv", dtype="string", keep_default_na=False)
+        glossary = pd.read_csv(folder / "grls_names.csv", dtype="string", keep_default_na=False)
         result = normalize(frame, "mnn_original", glossary.itertuples(index=False, name=None))
         print(result[["mnn_original", "mnn_normalized", "match_status"]].to_string(index=False))
     else:
         folder = base / "data/private/eis"
-        frame = pd.read_csv(folder/"working_rows.csv.gz", dtype="string", keep_default_na=False)
-        pairs = registry_pairs(base/"data/raw/grls")
+        frame = pd.read_csv(folder / "working_rows.csv.gz", dtype="string", keep_default_na=False)
+        pairs = registry_pairs(base / "data/raw/grls")
         result = normalize(frame, "Объект закупки: наименование товаров, работ, услуг", pairs)
-        result.to_csv(folder/"normalized_items.csv.gz", index=False, encoding="utf-8-sig", compression="gzip")
-        print(result["match_status"].value_counts().to_string())
+        result.to_csv(folder / "normalized_items.csv.gz", index=False, encoding="utf-8-sig", compression="gzip")
+        print(result.match_status.value_counts().to_string())
+
 
 if __name__ == "__main__":
-    main()
+    main() 
