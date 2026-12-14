@@ -1,4 +1,3 @@
--- Каждая позиция участвует в денежном показателе один раз.
 CREATE TEMP VIEW market_items AS
 WITH suppliers AS (
  SELECT contract_id, CASE WHEN COUNT(*)=1 THEN MIN(supplier_id) END AS supplier_id
