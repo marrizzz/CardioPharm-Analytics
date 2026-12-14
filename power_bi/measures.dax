@@ -1,4 +1,4 @@
-// Add each measure separately to Power BI Desktop. Single-select dim_scenario[scenario].
+
 Known amount RUB =
 IF(HASONEVALUE(dim_scenario[scenario]), DIVIDE(SUM(fact_procurement[amount_kopecks]), 100))
 
