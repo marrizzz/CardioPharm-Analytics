@@ -1,76 +1,124 @@
-"""Prepare private Power BI inputs from a validated local procurement database."""
+"""Export procurement items and the two repeat scenarios for Power BI."""
+
 import argparse
 import csv
 import sqlite3
-from pathlib import Path
 from contextlib import closing
+from pathlib import Path
+
 import pandas as pd
+
 from src.analyze_procurement import analyze, complete
 
 ROOT = Path(__file__).resolve().parents[1]
+QUERY = """
+    WITH supplier AS (
+        SELECT contract_id,
+               CASE WHEN COUNT(*) = 1 THEN MIN(supplier_id) END AS supplier_id,
+               COUNT(*) AS supplier_count
+        FROM bridge_contract_supplier GROUP BY contract_id
+    ), ranked AS (
+        SELECT *, ROW_NUMBER() OVER (
+            PARTITION BY contract_id, repeat_group_id ORDER BY item_id
+        ) AS rn
+        FROM v_target_items
+    )
+    SELECT i.item_id, i.contract_id, i.mnn_id, c.contract_date, c.customer_id,
+           d.region, s.supplier_id, COALESCE(s.supplier_count, 0) AS supplier_count,
+           i.quantity, i.unit_price, i.amount_kopecks, i.needs_review,
+           i.unresolved_exact_repeat, i.repeat_group_id,
+           CASE WHEN i.unresolved_exact_repeat = 0 OR i.rn = 1
+                THEN 1 ELSE 0 END AS keep_one
+    FROM ranked i JOIN fact_contracts c USING(contract_id)
+    LEFT JOIN dim_customer d USING(customer_id)
+    LEFT JOIN supplier s USING(contract_id) ORDER BY i.item_id
+"""
+SCENARIOS = ("A_keep_all", "B_keep_one")
+
+
+def check_scenarios(fact, expected_rows):
+    for expected in expected_rows:
+        rows = [row for row in fact if row["scenario"] == expected["scenario"]]
+        amounts = []
+        contracts = set()
+        for row in rows:
+            contracts.add(row["contract_id"])
+            if row["amount_kopecks"] is not None:
+                amounts.append(row["amount_kopecks"])
+        actual = (
+            len(rows), len(contracts), len(amounts),
+            sum(amounts) if amounts else None,
+        )
+        expected_metrics = (
+            expected["item_count"], expected["contract_count"],
+            expected["known_amount_rows"], expected["known_amount_kopecks"],
+        )
+        if actual != expected_metrics:
+            raise ValueError("Power BI export differs from SQL")
 
 
 def export_tables(db, groups=None):
     report = analyze(db, groups)
-    cursor = db.execute('''WITH supplier AS (
-        SELECT contract_id, CASE WHEN COUNT(*)=1 THEN MIN(supplier_id) END AS supplier_id,
-               COUNT(*) AS supplier_count
-        FROM bridge_contract_supplier GROUP BY contract_id
-    ), ranked AS (
-        SELECT *, ROW_NUMBER() OVER (PARTITION BY contract_id, repeat_group_id ORDER BY item_id) AS rn
-        FROM v_target_items
-    )
-    SELECT i.item_id, i.contract_id, i.mnn_id, c.contract_date, c.customer_id, d.region,
-           s.supplier_id, COALESCE(s.supplier_count,0) AS supplier_count,
-           i.quantity, i.unit_price, i.amount_kopecks, i.needs_review,
-           i.unresolved_exact_repeat, i.repeat_group_id,
-           CASE WHEN i.unresolved_exact_repeat=0 OR i.rn=1 THEN 1 ELSE 0 END AS keep_one
-    FROM ranked i JOIN fact_contracts c USING(contract_id)
-    LEFT JOIN dim_customer d USING(customer_id)
-    LEFT JOIN supplier s USING(contract_id) ORDER BY i.item_id''')
-    fields = [c[0] for c in cursor.description]
-    rows = [dict(zip(fields, r)) for r in cursor]
-    approval = dict(zip(groups.item_id, groups.price_group)) if groups is not None else {}
-    for r in rows:
-        group = approval.get(r['item_id'])
-        r['price_group'] = str(group) if group is not None else None
-        r['price_a'] = int(group is not None and r['unit_price'] is not None and r['unit_price'] > 0)
-        r['price_b'] = int(r['price_a'] and complete(pd.Series(r)))
-        r['both_missing'] = int(r['quantity'] is None and r['amount_kopecks'] is None)
-    # One row per item per scenario. DAX measures require exactly one scenario.
-    fact = [dict(r, scenario='A_keep_all') for r in rows]
-    fact += [dict(r, scenario='B_keep_one') for r in rows if r['keep_one']]
-    for s in report['v_repeat_sensitivity']:
-        part = [r for r in fact if r['scenario']==s['scenario']]
-        amounts = [r['amount_kopecks'] for r in part if r['amount_kopecks'] is not None]
-        actual = (len(part), len({r['contract_id'] for r in part}), len(amounts), sum(amounts) if amounts else None)
-        expected = tuple(s[k] for k in ('item_count','contract_count','known_amount_rows','known_amount_kopecks'))
-        if actual != expected:
-            raise ValueError('Power BI export differs from SQL')
-    mnn = [dict(zip(('mnn_id','mnn_name','pharmacological_class'),r)) for r in db.execute('SELECT * FROM dim_mnn ORDER BY mnn_id')]
-    return {'fact_procurement': fact, 'dim_mnn': mnn,
-            'dim_scenario': [{'scenario':s} for s in ('A_keep_all','B_keep_one')]}
+    cursor = db.cursor()
+    cursor.row_factory = sqlite3.Row
+    rows = [dict(row) for row in cursor.execute(QUERY)]
+    approval = {}
+    if groups is not None:
+        approval = dict(zip(groups.item_id, groups.price_group))
+
+    fact = []
+    for row in rows:
+        group = approval.get(row["item_id"])
+        row["price_group"] = str(group) if group is not None else None
+        price = row["unit_price"]
+        row["price_a"] = int(group is not None and price is not None and price > 0)
+        # Avoid conversion of exact integer kopecks to a floating-point number.
+        row["price_b"] = int(row["price_a"] and complete(pd.Series(row, dtype=object)))
+        row["both_missing"] = int(
+            row["quantity"] is None and row["amount_kopecks"] is None
+        )
+        fact.append(dict(row, scenario=SCENARIOS[0]))
+    for row in rows:
+        if row["keep_one"]:
+            fact.append(dict(row, scenario=SCENARIOS[1]))
+    check_scenarios(fact, report["v_repeat_sensitivity"])
+    mnn = [dict(row) for row in cursor.execute("SELECT * FROM dim_mnn ORDER BY mnn_id")]
+    return {
+        "fact_procurement": fact,
+        "dim_mnn": mnn,
+        "dim_scenario": [{"scenario": name} for name in SCENARIOS],
+    }
 
 
 def main():
-    p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument('--price-groups', type=Path)
-    args = p.parse_args()
-    source = ROOT/'data/local_db/cardiopharm.sqlite'
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--price-groups", type=Path)
+    args = parser.parse_args()
+    source = ROOT / "data/local_db/cardiopharm.sqlite"
     if not source.is_file():
-        p.error('Local database not found')
-    groups = pd.read_csv(args.price_groups, dtype={'price_group':str}) if args.price_groups else None
-    with closing(sqlite3.connect(source.resolve().as_uri()+'?mode=ro', uri=True)) as db:
+        parser.error("Local database not found")
+    groups = None
+    if args.price_groups:
+        groups = pd.read_csv(args.price_groups, dtype={"price_group": str})
+    with closing(sqlite3.connect(source.as_uri() + "?mode=ro", uri=True)) as db:
+        db.execute("BEGIN")
         tables = export_tables(db, groups)
-    out = ROOT/'data/local_db/power_bi'
-    out.mkdir(exist_ok=False)
-    for name, rows in tables.items():
-        with (out/(name+'.csv')).open('x', encoding='utf-8-sig', newline='') as f:
-            writer = csv.DictWriter(f, fieldnames=list(rows[0]))
-            writer.writeheader()
-            writer.writerows(rows)
-    print('Private Power BI inputs saved')
+    output = ROOT / "data/local_db/power_bi"
+    output.mkdir(exist_ok=False)
+    try:
+        for name, rows in tables.items():
+            path = output / f"{name}.csv"
+            with path.open("x", encoding="utf-8-sig", newline="") as file:
+                writer = csv.DictWriter(file, fieldnames=list(rows[0]))
+                writer.writeheader()
+                writer.writerows(rows)
+    except BaseException:
+        for name in tables:
+            (output / f"{name}.csv").unlink(missing_ok=True)
+        output.rmdir()
+        raise
+    print("Private Power BI inputs saved")
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     main()
