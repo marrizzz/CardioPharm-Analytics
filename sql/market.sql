@@ -11,10 +11,10 @@ LEFT JOIN suppliers s USING(contract_id);
 
 CREATE TEMP VIEW ranked_participants AS
 WITH totals AS (
- SELECT 'Поставщик' AS role,supplier_id AS participant,SUM(amount_kopecks) AS cents,
+ SELECT 'supplier' AS role,supplier_id AS participant,SUM(amount_kopecks) AS cents,
         COUNT(DISTINCT contract_id) AS contracts FROM market_items GROUP BY supplier_id
  UNION ALL
- SELECT 'Заказчик',customer_id,SUM(amount_kopecks),COUNT(DISTINCT contract_id)
+ SELECT 'customer',customer_id,SUM(amount_kopecks),COUNT(DISTINCT contract_id)
  FROM market_items GROUP BY customer_id
 ), shares AS (
  SELECT *,100.0*cents / NULLIF(SUM(cents) OVER(PARTITION BY role),0) AS pct FROM totals
