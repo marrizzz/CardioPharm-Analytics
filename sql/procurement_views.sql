@@ -1,7 +1,7 @@
 CREATE VIEW v_target_items AS
 SELECT * FROM fact_procurement_items WHERE match_status = 'Целевое МНН';
 
--- Сумма неизвестна, если ни одна стоимость не известна. Контракты не суммируются по МНН.
+
 CREATE VIEW v_procurement_total AS
 SELECT COUNT(*) AS item_count, COUNT(DISTINCT contract_id) AS contract_count,
        COUNT(amount_kopecks) AS known_amount_rows, SUM(amount_kopecks) AS known_amount_kopecks,
@@ -26,7 +26,7 @@ FROM v_target_items i JOIN fact_contracts c USING (contract_id)
 LEFT JOIN dim_customer d USING (customer_id)
 GROUP BY substr(c.contract_date, 1, 7), d.region;
 
--- Не распределяем сумму между несколькими поставщиками без основания.
+
 CREATE VIEW v_procurement_supplier AS
 WITH single_supplier AS (
     SELECT contract_id, CASE WHEN COUNT(*) = 1 THEN MIN(supplier_id) END AS supplier_id
@@ -37,8 +37,7 @@ SELECT s.supplier_id, COUNT(*) AS item_count, COUNT(DISTINCT i.contract_id) AS c
 FROM v_target_items i LEFT JOIN single_supplier s USING (contract_id)
 GROUP BY s.supplier_id;
 
--- Сценарий B допустим только после проверки полного ключа спорной группы при загрузке.
--- Защитная проверка: строки группы совпадают по статусу, МНН, количеству, цене и сумме.
+
 CREATE VIEW v_invalid_repeat_groups AS
 SELECT contract_id, repeat_group_id
 FROM fact_procurement_items WHERE unresolved_exact_repeat = 1
